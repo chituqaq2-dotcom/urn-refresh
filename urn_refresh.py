@@ -81,6 +81,31 @@ def test(n):
 def remove(n):
     if not DRY and n.get("client_id"): api("/network/remove-client", {"client_id": n["client_id"]})
 
+def list_proxies():
+    """2026-12-01: free plan allows 1 active proxy; list what the account holds (GET, then POST {})."""
+    for body in (None, {}):
+        r = api("/network/proxies", body)
+        if r: break
+    items = []
+    if isinstance(r, dict):
+        for k, v in r.items():
+            if isinstance(v, list): items += [x for x in v if isinstance(x, dict)]
+    elif isinstance(r, list): items = [x for x in r if isinstance(x, dict)]
+    print(json.dumps({"proxies_resp_keys": sorted(r.keys()) if isinstance(r, dict) else type(r).__name__,
+                      "proxies_item_keys": sorted(items[0].keys()) if items else [], "proxies_count": len(items)}))
+    return items
+
+def cleanup(keep_ids):
+    """Remove every client the account holds that is not one of our kept nodes."""
+    n = 0
+    for it in list_proxies():
+        cid = it.get("client_id") or (it.get("proxy_config_result") or {}).get("client_id") or it.get("id")
+        if cid and cid not in keep_ids:
+            if not DRY: api("/network/remove-client", {"client_id": cid}); n += 1
+    print(json.dumps({"cleanup_removed": n}))
+    if n: time.sleep(10)
+    return n
+
 def candidates(exclude):
     loc = api("/network/find-provider-locations", {"query": "United States"})
     small = [l["location_id"] for l in loc.get("locations", []) if l.get("country_code") == "us" and l.get("location_type") == "city" and l.get("provider_count", 99) <= 5]
@@ -134,8 +159,9 @@ def main():
         keep = [n for n in state if n["ok"]]; dropped = [n for n in state if not n["ok"]]
         for n in dropped: remove(n)
         if dropped: save_state(keep); time.sleep(10)
-        new_tested = []; tried = 0; exclude = {n["provider"] for n in state}
+        new_tested = []; tried = 0; cleaned_once = False; exclude = {n["provider"] for n in state}
         if len(keep) < TARGET and not DRY:
+            cleanup({n["client_id"] for n in keep})   # free the 1-proxy slot before creating
             pool = candidates(exclude)
             while len(keep) < TARGET and tried < MAX_NEW and pool:
                 batch = []
@@ -148,7 +174,9 @@ def main():
                         msg = (r.get("error") or {}).get("message", "no socks")
                         new_tested.append({"provider": p["client_id"], "ok": False, "err": msg})
                         if "a minute" in msg: pool.insert(0, p); time.sleep(65); continue   # free plan: 5 new proxies/min
-                        if "limit of" in msg: pool = []; break                              # free plan active-proxy cap reached
+                        if "limit of" in msg:                                               # free plan active-proxy cap reached
+                            if not cleaned_once and cleanup({n["client_id"] for n in keep + batch}): cleaned_once = True; pool.insert(0, p); continue
+                            pool = []; break
                         continue
                     batch.append({"provider": p["client_id"], "client_id": r.get("client_id") or pc.get("client_id"), "auth_token": pc["auth_token"],
                                   "proxy_host": pc["proxy_host"], "socks_proxy_port": pc["socks_proxy_port"], "added": int(time.time())})
