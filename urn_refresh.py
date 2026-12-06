@@ -26,7 +26,7 @@ KVB = f"{C}/accounts/{AC}/storage/kv/namespaces/{NS}/values/"
 ABBR = {"AT&T": "ATT", "Charter": "Spectrum", "Spectrum": "Spectrum", "Comcast": "Comcast", "Verizon": "Verizon",
         "Cox": "Cox", "Frontier": "Frontier", "CenturyLink": "CenturyLink", "Lumen": "CenturyLink", "T-Mobile": "TMobile",
         "Optimum": "Optimum", "Altice": "Optimum", "Windstream": "Windstream", "Mediacom": "Mediacom", "Google Fiber": "GoogleFiber"}
-FIELDS = ("provider", "client_id", "auth_token", "proxy_host", "socks_proxy_port", "ip", "bps", "city", "region", "isp", "as", "added")
+FIELDS = ("provider", "client_id", "auth_token", "proxy_host", "socks_proxy_port", "https_host", "https_port", "http_host", "http_port", "ip", "bps", "city", "region", "isp", "as", "added")
 
 def sh(args, timeout=60, inp=None):
     try: return subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=inp).stdout
@@ -60,8 +60,16 @@ def seed_from_local():
                    "proxy_host": r["proxy_host"], "socks_proxy_port": r["socks_proxy_port"], "added": int(time.time())})
     return st
 
+def hp(url):
+    """'https://host:port' -> (host, port); token lives in the host, no user/pass needed."""
+    try:
+        u = url.split("://", 1)[1].split("/", 1)[0].split("@")[-1]; h, p = u.rsplit(":", 1); return h, int(p)
+    except Exception: return None, None
+
 def test(n):
-    X = ["--socks5-hostname", f'{n["proxy_host"]}:{n["socks_proxy_port"]}', "--proxy-user", n["auth_token"] + ":"]
+    # 2026-12-06: SOCKS is UR Pro only; free plan gets https_proxy_url (token in hostname)
+    if n.get("https_host"): X = ["--proxy", f'https://{n["https_host"]}:{n["https_port"]}']
+    else: X = ["--socks5-hostname", f'{n["proxy_host"]}:{n["socks_proxy_port"]}', "--proxy-user", n["auth_token"] + ":"]
     ips = []; info = None
     for _ in range(3):
         try: j = json.loads(sh(["curl", "-s", "-m", "15", *X, "http://ip-api.com/json/?fields=status,query,city,regionName,countryCode,isp,org,as,proxy,hosting,mobile"], 20) or "{}")
@@ -78,8 +86,14 @@ def test(n):
     if info: n.update({"city": info.get("city"), "region": info.get("regionName"), "isp": info.get("isp"), "as": info.get("as")})
     return n
 
+def rm(cid):
+    r = api("/network/remove-client", {"client_id": cid})
+    err = (r.get("error") or {}).get("message") if isinstance(r, dict) else None
+    print(json.dumps({"remove_client": "error" if err else "ok", "msg": err, "resp_keys": sorted(r.keys()) if isinstance(r, dict) else None}))
+    return not err
+
 def remove(n):
-    if not DRY and n.get("client_id"): api("/network/remove-client", {"client_id": n["client_id"]})
+    if not DRY and n.get("client_id"): rm(n["client_id"])
 
 def list_proxies():
     """2026-12-01: free plan allows 1 active proxy; list what the account holds (GET, then POST {})."""
@@ -101,7 +115,7 @@ def cleanup(keep_ids):
     for it in list_proxies():
         cid = it.get("client_id") or (it.get("proxy_config_result") or {}).get("client_id") or it.get("id")
         if cid and cid not in keep_ids:
-            if not DRY: api("/network/remove-client", {"client_id": cid}); n += 1
+            if not DRY: rm(cid); n += 1
     print(json.dumps({"cleanup_removed": n}))
     if n: time.sleep(10)
     return n
@@ -123,10 +137,17 @@ def name(n):
 def render(nodes):
     plain = []; b64 = []; clash = []; names = []; seen = set()
     for n in nodes:
-        t, h, p = n["auth_token"], n["proxy_host"], n["socks_proxy_port"]
         nm = name(n); k = 2
         while nm in seen: nm = f"{name(n)}{k}"; k += 1
         seen.add(nm); names.append(nm)
+        if n.get("https_host"):
+            h, p = n["https_host"], n["https_port"]
+            plain.append(f"https://{h}:{p}#{nm}")
+            # sr: plain-HTTP url (if issued) for urn-sub's edgetunnel /http:// path, else the https url
+            b64.append(f'http://{n["http_host"]}:{n["http_port"]}#{nm}' if n.get("http_host") else f"https://{h}:{p}#{nm}")
+            clash.append(f'  - {{name: "{nm}", type: http, server: {h}, port: {p}, tls: true, sni: {h}, udp: false}}')
+            continue
+        t, h, p = n["auth_token"], n["proxy_host"], n["socks_proxy_port"]
         plain.append(f"socks://{t}:@{h}:{p}#{nm}")
         b64.append(f"socks://{base64.urlsafe_b64encode((t+':').encode()).decode().rstrip('=')}@{h}:{p}#{nm}")
         clash.append(f'  - {{name: "{nm}", type: socks5, server: {h}, port: {p}, username: "{t}", password: "", udp: false}}')
@@ -170,16 +191,22 @@ def main():
                     r = api("/network/auth-client", {"description": "hark-urn", "device_spec": "hark",
                             "proxy_config": {"initial_device_state": {"location": {"connect_location_id": {"client_id": p["client_id"]}}}}})
                     tried += 1; pc = r.get("proxy_config_result") or {}
-                    if r.get("error") or not pc.get("socks_proxy_port"):
-                        msg = (r.get("error") or {}).get("message", "no socks")
+                    hh, hpt = hp(pc.get("https_proxy_url") or ""); th, tp = hp(pc.get("http_proxy_url") or "")
+                    if not r.get("error") and not hh and not pc.get("socks_proxy_port"):
+                        print(json.dumps({"auth_client_result_keys": sorted(pc.keys())}))
+                        cid0 = r.get("client_id") or pc.get("client_id")
+                        if cid0: rm(cid0)   # don't leave an unusable proxy holding the 1-proxy slot
+                    if r.get("error") or not (hh or pc.get("socks_proxy_port")):
+                        msg = (r.get("error") or {}).get("message", "no proxy url")
                         new_tested.append({"provider": p["client_id"], "ok": False, "err": msg})
                         if "a minute" in msg: pool.insert(0, p); time.sleep(65); continue   # free plan: 5 new proxies/min
                         if "limit of" in msg:                                               # free plan active-proxy cap reached
                             if not cleaned_once and cleanup({n["client_id"] for n in keep + batch}): cleaned_once = True; pool.insert(0, p); continue
                             pool = []; break
                         continue
-                    batch.append({"provider": p["client_id"], "client_id": r.get("client_id") or pc.get("client_id"), "auth_token": pc["auth_token"],
-                                  "proxy_host": pc["proxy_host"], "socks_proxy_port": pc["socks_proxy_port"], "added": int(time.time())})
+                    batch.append({"provider": p["client_id"], "client_id": r.get("client_id") or pc.get("client_id"), "auth_token": pc.get("auth_token"),
+                                  "proxy_host": pc.get("proxy_host"), "socks_proxy_port": pc.get("socks_proxy_port"),
+                                  "https_host": hh, "https_port": hpt, "http_host": th, "http_port": tp, "added": int(time.time())})
                 save_state(keep + batch)  # crash-safe: pending clients are recorded so the next run retests/removes them
                 time.sleep(5)
                 with cf.ThreadPoolExecutor(8) as ex: batch = list(ex.map(test, batch))
