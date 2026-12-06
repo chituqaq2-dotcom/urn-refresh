@@ -143,8 +143,7 @@ def render(nodes):
         if n.get("https_host"):
             h, p = n["https_host"], n["https_port"]
             plain.append(f"https://{h}:{p}#{nm}")
-            # sr: plain-HTTP url (if issued) for urn-sub's edgetunnel /http:// path, else the https url
-            b64.append(f'http://{n["http_host"]}:{n["http_port"]}#{nm}' if n.get("http_host") else f"https://{h}:{p}#{nm}")
+            b64.append(f"https://{h}:{p}#{nm}")   # free plan's http_proxy_url answers 'Not authorized'; https only
             clash.append(f'  - {{name: "{nm}", type: http, server: {h}, port: {p}, tls: true, sni: {h}, udp: false}}')
             continue
         t, h, p = n["auth_token"], n["proxy_host"], n["socks_proxy_port"]
